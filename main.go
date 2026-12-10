@@ -11,7 +11,6 @@ import (
 	"crypto/sha1"
 	"crypto/tls"
 	"crypto/x509"
-	_ "embed"
 	"encoding/pem"
 	"errors"
 	"io"
@@ -31,30 +30,38 @@ const hostSuffix = ".dl.playstation.net"
 // defaultHost serves requests that carry no usable Host header.
 const defaultHost = "a0.ww.np.dl.playstation.net"
 
-// SCEI DNAS Root 05. Sony's leaf is SHA-1 signed, which Go's verifier refuses, so verifyChain checks it by hand.
-//
-//go:embed sony_root.pem
-var sonyRootPEM []byte
-
 var versionRE = regexp.MustCompile(`<package version="([^"]*)"`)
 
 type hostKey struct{}
 
-func sonyRoot() *x509.Certificate {
-	b, _ := pem.Decode(sonyRootPEM)
+func loadSonyRoot() (*x509.Certificate, error) {
+	var pemBytes []byte
+	if raw := strings.TrimSpace(os.Getenv("NP_SONY_ROOT_CERT_PEM")); raw != "" {
+		pemBytes = []byte(raw)
+	} else {
+		path := strings.TrimSpace(os.Getenv("NP_SONY_ROOT_CERT_FILE"))
+		if path == "" {
+			path = "/etc/openpak/sony_root.pem"
+		}
+		var err error
+		pemBytes, err = os.ReadFile(path)
+		if err != nil {
+			return nil, err
+		}
+	}
+	b, _ := pem.Decode(pemBytes)
 	if b == nil {
-		panic("sony_root.pem")
+		return nil, errors.New("invalid Sony root PEM")
 	}
-	c, err := x509.ParseCertificate(b.Bytes)
-	if err != nil {
-		panic(err)
-	}
-	return c
+	return x509.ParseCertificate(b.Bytes)
 }
 
 // verifyChain pins the connection to Sony's root: the leaf must be signed (RSA PKCS#1 v1.5, SHA-1) by it,
 // be in date, and carry a wildcard or exact common name matching the host.
 func verifyChain(root *x509.Certificate, host string, now time.Time, certs []*x509.Certificate) error {
+	if root == nil {
+		return errors.New("pinned Sony root certificate not configured")
+	}
 	if len(certs) == 0 {
 		return errors.New("no certificate")
 	}
@@ -177,7 +184,11 @@ func main() {
 		addr = ":8534"
 	}
 	slog.Info("np-update listening", "addr", addr)
-	srv := &http.Server{Addr: addr, Handler: handler(sonyTransport(sonyRoot())), ReadHeaderTimeout: 10 * time.Second}
+	root, err := loadSonyRoot()
+	if err != nil {
+		slog.Warn("np-update starting without pinned Sony root certificate", "err", err)
+	}
+	srv := &http.Server{Addr: addr, Handler: handler(sonyTransport(root)), ReadHeaderTimeout: 10 * time.Second}
 	if err := srv.ListenAndServe(); err != nil {
 		slog.Error("np-update stopped", "err", err)
 		os.Exit(1)

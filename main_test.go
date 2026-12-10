@@ -1,7 +1,12 @@
 package main
 
 import (
+	"crypto/rand"
+	"crypto/rsa"
 	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
+	"math/big"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -66,12 +71,37 @@ func TestUpstreamDownIsNoUpdate(t *testing.T) {
 }
 
 func TestRootParses(t *testing.T) {
-	root := sonyRoot()
-	if root.Subject.CommonName != "SCEI DNAS Root 05" {
+	k, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "Test Root CA"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(time.Hour),
+		IsCA:                  true,
+		BasicConstraintsValid: true,
+		SignatureAlgorithm:    x509.SHA1WithRSA,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &k.PublicKey, k)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	t.Setenv("NP_SONY_ROOT_CERT_PEM", string(p))
+	root, err := loadSonyRoot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if root.Subject.CommonName != "Test Root CA" {
 		t.Fatal(root.Subject)
 	}
 	if err := verifyChain(root, "a0.ww.np.dl.playstation.net", time.Now(), []*x509.Certificate{root}); err == nil {
 		t.Fatal("root must not pass as a leaf")
+	}
+	if err := verifyChain(nil, "a0.ww.np.dl.playstation.net", time.Now(), []*x509.Certificate{root}); err == nil {
+		t.Fatal("nil root must be refused")
 	}
 }
 
@@ -80,7 +110,11 @@ func TestLiveSony(t *testing.T) {
 	if os.Getenv("NP_UPDATE_LIVE") == "" {
 		t.Skip()
 	}
-	srv := httptest.NewServer(handler(sonyTransport(sonyRoot())))
+	root, err := loadSonyRoot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(handler(sonyTransport(root)))
 	defer srv.Close()
 	req, _ := http.NewRequest("GET", srv.URL+"/tpl/np/NPEB01270/NPEB01270-ver.xml", nil)
 	req.Host = "a0.ww.np.dl.playstation.net"
